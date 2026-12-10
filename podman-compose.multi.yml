@@ -1,0 +1,51 @@
+# One Compose project per WebLogic server; use ./wls-compose to populate variables.
+# Oracle Linux / Podman: SELinux stays enabled. No privileged containers.
+services:
+  weblogic:
+    image: ${WLS_IMAGE}
+    container_name: ${WLS_CONTAINER}
+    hostname: ${WLS_LISTEN_HOST}
+    user: "${WLS_UID}:${WLS_GID}"
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 120s
+    mem_limit: ${WLS_MEM_LIMIT}
+    entrypoint: ["/bin/bash", "/opt/wls-platform/${WLS_ROLE}.sh"]
+    labels:
+      wls.domain: ${DOMAIN_NAME}
+      wls.role: ${WLS_ROLE}
+      wls.server: ${SERVER_NAME}
+    environment:
+      DOMAIN_NAME: ${DOMAIN_NAME}
+      CLUSTER_NAME: ${CLUSTER_NAME}
+      ADMIN_NAME: ${ADMIN_NAME}
+      ADMIN_HOST: ${ADMIN_HOST}
+      ADMIN_PORT: ${ADMIN_PORT}
+      ADMIN_SSL_PORT: ${ADMIN_SSL_PORT}
+      SERVER_NAME: ${SERVER_NAME}
+      SERVER_HOST: ${SERVER_HOST}
+      MS_PORT: ${MS_PORT}
+      MS_ADMIN_PORT: ${MS_ADMIN_PORT}
+      NM_PORT: ${NM_PORT}
+      WLS_ROLE: ${WLS_ROLE}
+      USER_MEM_ARGS: ${WLS_MEM_ARGS}
+      DERBY_FLAG: "false"
+    tmpfs:
+      - /run/wls:rw,nosuid,nodev,noexec,mode=1777
+    volumes:
+      - data:/u01/oracle/user_projects
+      - "${WLS_EXPORT_PATH}:/export:${WLS_EXPORT_MODE},z"
+      - "${WLS_SECRET_PATH}:/run/secrets:ro,Z"
+      - "${WLS_SCRIPT_PATH}:/opt/wls-platform:ro,z"
+    network_mode: host
+    healthcheck:
+      test: ["CMD", "/bin/bash", "/opt/wls-platform/health.sh"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+volumes:
+  data:
+    external: true
+    name: ${WLS_VOLUME}

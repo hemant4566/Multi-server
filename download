@@ -1,0 +1,5 @@
+/secrets/
+/export/
+/runtime/
+/domain.properties.local
+__pycache__/

@@ -1,0 +1,22 @@
+# One folder = one domain. Plain KEY=VALUE, no shell expansion.
+WLS_IMAGE=container-registry.oracle.com/middleware/weblogic:15.1.1.0-generic-jdk21-ol9
+DOMAIN_NAME=production-domain
+CLUSTER_NAME=production-cluster
+ADMIN_NAME=AdminServer
+MODE=single
+# single mode: leave empty to use <DOMAIN_NAME>-admin as internal DNS alias.
+# multi mode: set the actual admin machine's DNS name.
+ADMIN_HOST=
+# Administration port is HTTPS/T3S, NOT cleartext HTTP.
+ADMIN_PORT=7001
+ADMIN_SSL_PORT=7002
+ADMIN_BIND_IP=127.0.0.1
+APP_BIND_IP=127.0.0.1
+# Optional DNS name or IP clients use (must appear in the leaf certificate SAN).
+ADMIN_PUBLIC_HOST=localhost
+APP_PUBLIC_HOST=localhost
+ADMIN_MEM_ARGS=-Xms512m -Xmx1g
+ADMIN_MEM_LIMIT=1536m
+# production = supply organization-issued certificates. local-ca = explicit private lab CA.
+TLS_MODE=production
+START_TIMEOUT=900

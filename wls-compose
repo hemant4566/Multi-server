@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Oracle Linux Podman Compose launcher. Standard-library only; no shell evaluation."""
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+os.chdir(ROOT)
+os.umask(0o077)
+NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,30}$')
+DOMAIN = re.compile(r'^[a-z][a-z0-9-]{1,30}$')
+DNS = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$')
+MEM = re.compile(r'^[1-9][0-9]*[mMgG]$')
+JAVA_MEM = re.compile(r'^-Xms[1-9][0-9]*[mMgG] -Xmx[1-9][0-9]*[mMgG]$')
+
+class Failure(Exception): pass
+
+def need(ok, msg):
+    if not ok: raise Failure(msg)
+
+def run(*args, capture=False, env=None, check=True, input=None):
+    r = subprocess.run([str(x) for x in args], text=True, input=input,
+                       stdout=subprocess.PIPE if capture else None,
+                       stderr=subprocess.PIPE if capture else None,
+                       env=env)
+    if check and r.returncode:
+        detail = (r.stderr or '').strip() if capture else ''
+        raise Failure('Command failed: ' + str(args[0]) + ' ' + str(args[1] if len(args)>1 else '') + (('\n'+detail) if detail else ''))
+    return r.stdout.strip() if capture else r.returncode
+
+def read_props(path):
+    need(path.is_file(), f'Missing {path.relative_to(ROOT)}')
+    values = {}
+    for i,line in enumerate(path.read_text().splitlines(),1):
+        if not line.strip() or line.lstrip().startswith('#'): continue
+        need('=' in line, f'{path.name}:{i}: expected KEY=VALUE')
+        k,v = line.split('=',1); k=k.strip(); v=v.strip()
+        need(bool(re.fullmatch(r'[A-Z][A-Z0-9_]*',k)), f'{path.name}:{i}: invalid key')
+        need(k not in values, f'{path.name}:{i}: duplicate key {k}')
+        need(not any(c in v for c in ('\x00','\r','\n','$','`')), f'{path.name}:{i}: shell expansions are not allowed')
+        values[k] = v
+    return values
+
+def port(value, label):
+    need(str(value).isdigit() and 1024 <= int(value) <= 65535, f'{label} must be 1024–65535')
+    return int(value)
+
+def slug(name): return name.lower().replace('_','-')
+
+def host(value, label):
+    need(bool(DNS.fullmatch(value)) and '..' not in value and all(0<len(p)<=63 and not p.startswith('-') and not p.endswith('-') for p in value.split('.')), f'Invalid DNS name for {label}')
+    return value
+
+def valid_mem(args, limit, label):
+    need(bool(JAVA_MEM.fullmatch(args)) and bool(MEM.fullmatch(limit)), f'{label}: use -Xms512m -Xmx1g and limit like 1536m')
+    def mb(v): return int(v[:-1])*(1024 if v[-1].lower()=='g' else 1)
+    a,b=args.split(); low,high=mb(a[4:]),mb(b[4:]); cap=mb(limit)
+    need(0 < low <= high < cap and cap-high >= 256, f'{label}: reserve at least 256 MB above Xmx')
+
+def read_domain():
+    d = read_props(ROOT/'domain.properties')
+    required = 'WLS_IMAGE DOMAIN_NAME CLUSTER_NAME ADMIN_NAME MODE ADMIN_HOST ADMIN_PORT ADMIN_SSL_PORT ADMIN_BIND_IP APP_BIND_IP ADMIN_MEM_ARGS ADMIN_MEM_LIMIT TLS_MODE START_TIMEOUT'.split()
+    for k in required: need(k in d, f'Missing {k} in domain.properties')
+    need(bool(DOMAIN.fullmatch(d['DOMAIN_NAME'])), 'DOMAIN_NAME must be 2–31 lowercase DNS-safe characters')
+    need(bool(NAME.fullmatch(d['ADMIN_NAME'])) and bool(NAME.fullmatch(d['CLUSTER_NAME'])), 'Invalid admin or cluster name')
+    need(d['MODE'] in ('single','multi'), 'MODE must be single or multi')
+    need(d['TLS_MODE'] in ('production','local-ca'), 'TLS_MODE must be production or local-ca')
+    need(d['WLS_IMAGE'].startswith('container-registry.oracle.com/middleware/weblogic:' ) or d['WLS_IMAGE'].startswith('container-registry.oracle.com/middleware/weblogic@sha256:'), 'Use a fully qualified Oracle WebLogic image (tag or digest)')
+    if d['MODE']=='single':
+        default = d['DOMAIN_NAME']+'-admin'
+        need(d['ADMIN_HOST'] in ('',default), f'Single mode ADMIN_HOST must be empty or {default}')
+        d['ADMIN_HOST']=default
+    else: host(d['ADMIN_HOST'],'ADMIN_HOST')
+    for k in ('ADMIN_PORT','ADMIN_SSL_PORT'): d[k]=str(port(d[k],k))
+    for k in ('ADMIN_BIND_IP','APP_BIND_IP'):
+        try: ipaddress.IPv4Address(d[k])
+        except ValueError: raise Failure(f'{k} must be an IPv4 bind address')
+    for k in ('ADMIN_PUBLIC_HOST','APP_PUBLIC_HOST'):
+        d.setdefault(k,'')
+        if d[k]: host(d[k],k)
+    valid_mem(d['ADMIN_MEM_ARGS'],d['ADMIN_MEM_LIMIT'],'admin')
+    need(d['START_TIMEOUT'].isdigit() and 60<=int(d['START_TIMEOUT'])<=7200, 'START_TIMEOUT must be 60–7200 seconds')
+    return d
+
+def read_servers(d):
+    out={}; slugs={'admin'}
+    for p in sorted((ROOT/'servers').glob('*.env')):
+        s=read_props(p); name=s.get('MS_NAME','')
+        need(bool(NAME.fullmatch(name)) and p.stem==name, f'Invalid server name or filename: {p.name}')
+        need(name.lower()!=d['ADMIN_NAME'].lower() and slug(name) not in slugs, f'Duplicate or reserved server name: {name}')
+        slugs.add(slug(name))
+        for k in ('MS_PORT','MS_ADMIN_PORT','NM_PORT'): s[k]=str(port(s.get(k,''),f'{name}.{k}'))
+        s.setdefault('MS_HOST',''); s.setdefault('MS_MEM_ARGS','-Xms1g -Xmx2g'); s.setdefault('MS_MEM_LIMIT','2560m')
+        if d['MODE']=='single':
+            default=d['DOMAIN_NAME']+'-'+slug(name)
+            need(s['MS_HOST'] in ('',default), f'{name}: MS_HOST must be empty or {default}')
+            s['MS_HOST']=default
+        else: host(s['MS_HOST'],f'{name}.MS_HOST')
+        valid_mem(s['MS_MEM_ARGS'],s['MS_MEM_LIMIT'],name)
+        out[name]=s
+    need(len(out)<=29,'At most 29 managed servers in this platform')
+    validate_ports(d,out)
+    return out
+
+def validate_ports(d,servers):
+    used={}
+    for label,p in [('admin.ADMIN_PORT',d['ADMIN_PORT']),('admin.ADMIN_SSL_PORT',d['ADMIN_SSL_PORT'])]+[(f'{n}.{k}',s[k]) for n,s in servers.items() for k in ('MS_PORT','MS_ADMIN_PORT','NM_PORT')]:
+        need(p not in used,f'Duplicate port {p}: {used.get(p)} and {label}'); used[p]=label
+
+def check_platform():
+    need(sys.platform.startswith('linux'),'Run this launcher on Oracle Linux, not Windows/macOS')
+    for cmd in ('podman','podman-compose','openssl'):
+        need(shutil.which(cmd),f'{cmd} is not installed')
+    if shutil.which('getenforce'):
+        state=run('getenforce',capture=True); print('SELinux:',state)
+        need(state=='Enforcing','This security-focused deployment requires SELinux Enforcing; no OS setting was changed')
+    else: raise Failure('getenforce unavailable; cannot verify SELinux Enforcing')
+    info=json.loads(run('podman','info','--format','json',capture=True))
+    sec=info.get('host',{}).get('security',{})
+    need(sec.get('selinuxEnabled') is True,'Podman does not report SELinux labeling enabled')
+    need(sec.get('seccompEnabled') is True,'Podman does not report seccomp enabled')
+
+def image_user(d):
+    image=d['WLS_IMAGE']
+    if run('podman','image','exists',image,check=False): run('podman','pull',image)
+    base=['podman','run','--rm','--network','none','--cap-drop','ALL','--security-opt','no-new-privileges','--entrypoint','/usr/bin/id',image]
+    uid=int(run(*base,'-u','oracle',capture=True)); gid=int(run(*base,'-g','oracle',capture=True))
+    need(uid>0,'Oracle image oracle account must not be root')
+    return uid,gid
+
+def mapped_chown(path, uid, gid):
+    if os.geteuid()==0: os.chown(path,uid,gid)
+    else: run('podman','unshare','chown',f'{uid}:{gid}',path)
+
+def private_file(p):
+    need(p.is_file() and not p.is_symlink(),f'Missing or unsafe secret file: {p.name}')
+    need(not (p.stat().st_mode & 0o077),f'Secret {p.name} must be owner-only (chmod 600)')
+
+def check_secrets():
+    s=ROOT/'secrets'; need(s.is_dir() and not s.is_symlink(),'Create secrets/ from secrets.example/ first')
+    need(not (s.stat().st_mode & 0o077),'secrets/ must be private (chmod 700 secrets)')
+    for name in ('admin.properties','keystore_password','app.env'): private_file(s/name)
+    lines=(s/'admin.properties').read_text().splitlines()
+    need(len(lines)==2 and lines[0].startswith('username=') and lines[1].startswith('password='),'admin.properties must have exactly username= and password= lines')
+    u,p=lines[0][9:],lines[1][9:]
+    need(bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,63}',u)),'Invalid administrator username')
+    need(len(p)>=12 and len(p)<=128 and not any(c.isspace() or c in '\\"\'' for c in p) and any(c.isdigit() for c in p) and any(not c.isalnum() for c in p) and 'REPLACE_WITH' not in p,'Administrator password must be 12–128 characters, include a digit and special character, and contain no whitespace, quotes or backslash')
+    ks=(s/'keystore_password').read_text().rstrip('\r\n')
+    need(bool(re.fullmatch(r'[A-Za-z0-9._@%+=:!#$^*\-]{16,128}',ks)) and 'REPLACE_WITH' not in ks and any(c.isdigit() for c in ks) and any(not c.isalnum() for c in ks),'Use a 16–128 character keystore password with digits and special characters (no quotes, whitespace or backslash)')
+    for line in (s/'app.env').read_text().splitlines():
+        if not line or line.startswith('#'): continue
+        need(bool(re.match(r'^APP_[A-Za-z0-9_]+=.*$',line)),'app.env permits APP_ variables only (KEY=VALUE)')
+
+def cert_helper(d,*args,capture=False):
+    # Root within its user namespace; no privileged mode, no network, no capabilities.
+    base=['podman','run','--rm','--user','0:0','--network','none','--cap-drop','ALL','--security-opt','no-new-privileges',
+          '-e','LC_ALL=C','-v',f'{ROOT}/secrets:/work:rw,Z','-v',f'{ROOT}/scripts:/opt/wls-platform:ro,z',
+          '--entrypoint','/bin/bash',d['WLS_IMAGE'],'/opt/wls-platform/certificates.sh']
+    return run(*base,*args,capture=capture)
+
+def cert_sans(d,name,s=None):
+    admin=name=='admin'; h=d['ADMIN_HOST'] if admin else s['MS_HOST']
+    public=d['ADMIN_PUBLIC_HOST'] if admin else d['APP_PUBLIC_HOST']
+    bind=d['ADMIN_BIND_IP'] if admin else d['APP_BIND_IP']
+    vals=[h,public]
+    if d['MODE']=='single': vals+=['localhost','127.0.0.1']; vals += [bind] if bind!='0.0.0.0' else []
+    if d['MODE']=='single': vals += [h+'.'+d['DOMAIN_NAME']+'-net']
+    result=[]
+    for v in dict.fromkeys(vals):
+        if not v: continue
+        try: ipaddress.ip_address(v); result.append('ip:'+v)
+        except ValueError: result.append('dns:'+v)
+    return h,','.join(result)
+
+def ensure_cert(d,name,s=None,generate=False):
+    h,san=cert_sans(d,name,s); key=ROOT/'secrets'/f'identity-{name}.p12'
+    if generate and d['TLS_MODE']=='local-ca':
+        cert_helper(d,'ca',d['DOMAIN_NAME']); cert_helper(d,'leaf',name,h,san)
+    for p in (ROOT/'secrets'/'ca.pem',ROOT/'secrets'/'trust.p12',key): private_file(p)
+    pem=cert_helper(d,'verify',name,capture=True)
+    need('-----BEGIN CERTIFICATE-----' in pem,'Unable to export identity certificate')
+    # openssl verify authenticates the certificate and hostname using the provided CA bundle.
+    ca=ROOT/'secrets'/'ca.pem'
+    try: ipaddress.ip_address(h); match=['-verify_ip',h]
+    except ValueError: match=['-verify_hostname',h]
+    run('openssl','verify','-CAfile',ca,'-untrusted',ca,'-purpose','sslserver',*match,input=pem+'\n',capture=True)
+    run('openssl','x509','-checkend','86400','-noout',input=pem+'\n',capture=True)
+    public=d['ADMIN_PUBLIC_HOST'] if name=='admin' else d['APP_PUBLIC_HOST']
+    if public:
+        try: ipaddress.ip_address(public); match=['-verify_ip',public]
+        except ValueError: match=['-verify_hostname',public]
+        run('openssl','verify','-CAfile',ca,'-untrusted',ca,'-purpose','sslserver',*match,input=pem+'\n',capture=True)
+
+def ensure_network(d):
+    if d['MODE']=='single':
+        n=d['DOMAIN_NAME']+'-net'
+        if run('podman','network','exists',n,check=False): run('podman','network','create','--driver','bridge',n)
+        net=json.loads(run('podman','network','inspect',n,capture=True))[0]
+        need(net.get('driver')=='bridge' and net.get('dns_enabled') is True, f'{n} must be a DNS-enabled Podman bridge')
+
+def ensure_export(gid):
+    p=ROOT/'export'; p.mkdir(exist_ok=True,mode=0o700)
+    need(not p.is_symlink(),'export/ must not be a symlink')
+    mapped_chown(p,0,gid); p.chmod(0o770)
+
+def ensure_volume(d,volume,uid,gid):
+    if run('podman','volume','exists',volume,check=False): run('podman','volume','create',volume)
+    run('podman','run','--rm','--network','none','--user','0:0','--cap-drop','ALL','--cap-add','CHOWN','--cap-add','FOWNER','--cap-add','DAC_OVERRIDE','--security-opt','no-new-privileges',
+        '-v',f'{volume}:/data','--entrypoint','/bin/bash',d['WLS_IMAGE'],'-c','chown "$1:$2" /data && chmod 0750 /data','volume-init',uid,gid)
+
+def identity(d,name,s,uid,gid):
+    project=d['DOMAIN_NAME']+'-'+('admin' if name=='admin' else slug(name)); admin=name=='admin'
+    h=d['ADMIN_HOST'] if admin else s['MS_HOST']
+    conf={'WLS_IMAGE':d['WLS_IMAGE'],'WLS_CONTAINER':project,'WLS_UID':str(uid),'WLS_GID':str(gid),
+          'WLS_LISTEN_HOST':h,'WLS_ROLE':'admin' if admin else 'ms','DOMAIN_NAME':d['DOMAIN_NAME'],'CLUSTER_NAME':d['CLUSTER_NAME'],
+          'ADMIN_NAME':d['ADMIN_NAME'],'ADMIN_HOST':d['ADMIN_HOST'],'ADMIN_PORT':d['ADMIN_PORT'],'ADMIN_SSL_PORT':d['ADMIN_SSL_PORT'],
+          'SERVER_NAME':d['ADMIN_NAME'] if admin else name,'SERVER_HOST':h,'MS_PORT':'0' if admin else s['MS_PORT'],
+          'MS_ADMIN_PORT':'0' if admin else s['MS_ADMIN_PORT'],'NM_PORT':'0' if admin else s['NM_PORT'],
+          'WLS_MEM_ARGS':d['ADMIN_MEM_ARGS'] if admin else s['MS_MEM_ARGS'],'WLS_MEM_LIMIT':d['ADMIN_MEM_LIMIT'] if admin else s['MS_MEM_LIMIT'],
+          'WLS_EXPORT_PATH':str(ROOT/'export'),'WLS_EXPORT_MODE':'rw' if admin else 'ro','WLS_SECRET_PATH':str(ROOT/'runtime'/project/'secrets'),
+          'WLS_SCRIPT_PATH':str(ROOT/'scripts'),'WLS_NETWORK':d['DOMAIN_NAME']+'-net','WLS_VOLUME':project+'-data',
+          'WLS_BIND_IP':d['ADMIN_BIND_IP'] if admin else d['APP_BIND_IP'],'WLS_PUBLIC_PORT':d['ADMIN_PORT'] if admin else s['MS_PORT']}
+    return project,conf
+
+def stage(conf,name,gid):
+    dst=Path(conf['WLS_SECRET_PATH']); dst.mkdir(parents=True,exist_ok=True,mode=0o700)
+    need(not dst.is_symlink(),'Runtime secret directory must not be a symlink')
+    mapped_chown(dst,0,gid); dst.chmod(0o750)
+    for source,target in [('admin.properties','wls_admin'),('keystore_password','keystore_password'),('app.env','app_env'),('ca.pem','ca.pem'),('trust.p12','trust.p12'),(f'identity-{name}.p12','identity.p12')]:
+        src=ROOT/'secrets'/source; private_file(src)
+        temp=dst/(target+'.new')
+        if temp.exists(): temp.unlink()
+        shutil.copyfile(src,temp); temp.chmod(0o440); mapped_chown(temp,0,gid); os.replace(temp,dst/target)
+
+def compose(d,project,conf,*args):
+    env=os.environ.copy(); env.update(conf)
+    # Prevent unrelated caller variables from selecting a different Compose project/file.
+    for k in ('COMPOSE_FILE','COMPOSE_PROJECT_NAME','COMPOSE_PROFILES','COMPOSE_PATH_SEPARATOR','COMPOSE_ENV_FILES'): env.pop(k,None)
+    file='podman-compose.yml' if d['MODE']=='single' else 'podman-compose.multi.yml'
+    run('podman-compose','-p',project,'-f',str(ROOT/file),*args,env=env)
+
+def exists_container(project): return run('podman','container','exists',project,check=False)==0
+
+def is_running(project): return exists_container(project) and run('podman','inspect','--format','{{.State.Running}}',project,capture=True)=='true'
+
+def wait_healthy(project,seconds):
+    until=time.monotonic()+seconds
+    while time.monotonic()<until:
+        state=run('podman','inspect','--format','{{.State.Status}} {{.State.Health.Status}}',project,capture=True)
+        if state.endswith(' healthy'): print(f'{project}: healthy'); return
+        if state.split()[0] in ('exited','stopped','dead'):
+            raise Failure(f'{project} exited; inspect logs with podman logs {project}')
+        time.sleep(5)
+    raise Failure(f'{project} did not become healthy within {seconds} seconds. Check podman logs {project}; TLS and security were not bypassed.')
+
+def check_bind(d,conf):
+    if d['MODE']=='single': addresses=[conf['WLS_BIND_IP']]; ports=[int(conf['WLS_PUBLIC_PORT'])]
+    else:
+        addresses=list(dict.fromkeys(v[4][0] for v in socket.getaddrinfo(conf['WLS_LISTEN_HOST'],None,socket.AF_INET,socket.SOCK_STREAM)))
+        need(addresses,'Host DNS must resolve to a local IPv4 address in multi mode')
+        ports=[int(conf['ADMIN_PORT']),int(conf['ADMIN_SSL_PORT'])] if conf['WLS_ROLE']=='admin' else [int(conf[k]) for k in ('MS_PORT','MS_ADMIN_PORT','NM_PORT')]
+    for a in addresses:
+        for p in ports:
+            try:
+                with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock: sock.bind((a,p))
+            except OSError as e: raise Failure(f'Cannot bind {a}:{p}: {e}. Check local host, port usage and firewall policy.')
+
+def template_exists():
+    p=ROOT/'export'/'managed-domain.jar'
+    if not p.exists(): return False
+    if os.geteuid()==0: return p.stat().st_size>0
+    return run('podman','unshare','test','-s',p,check=False)==0
+
+def init(d,servers,managed_only=False):
+    check_secrets(); uid,gid=image_user(d); ensure_export(gid); ensure_network(d)
+    if not managed_only:
+        ensure_cert(d,'admin',generate=True)
+        if d['TLS_MODE']=='local-ca':
+            for n,s in servers.items(): ensure_cert(d,n,s,generate=True)
+    print('Initialization complete. Production identities must be supplied for each managed server before starting it.')
+
+def start(d,servers,name,recreate=False):
+    need(name=='admin' or name in servers,f'Unknown server {name}')
+    check_secrets(); uid,gid=image_user(d); s=servers.get(name); project,conf=identity(d,name,s,uid,gid)
+    if is_running(project) and not recreate:
+        print(f'{project} already running; use --recreate only for supported runtime changes.'); wait_healthy(project,int(d['START_TIMEOUT'])); return
+    if exists_container(project) and recreate: compose(d,project,conf,'down')
+    check_bind(d,conf); ensure_export(gid); ensure_network(d)
+    ensure_cert(d,name,s,generate=(d['TLS_MODE']=='local-ca' and (ROOT/'secrets'/'ca.p12').exists()))
+    if name!='admin': need(template_exists(),'Missing export/managed-domain.jar. Start admin successfully or import the template first.')
+    stage(conf,name,gid); ensure_volume(d,conf['WLS_VOLUME'],uid,gid)
+    compose(d,project,conf,'up','-d'); wait_healthy(project,int(d['START_TIMEOUT']))
+
+def add(d,servers,a):
+    name=a.name; need(bool(NAME.fullmatch(name)), 'Invalid managed server name')
+    need(name.lower()!=d['ADMIN_NAME'].lower() and slug(name)!='admin' and all(slug(name)!=slug(n) for n in servers),'Duplicate or reserved server name')
+    need(len(servers)<29,'At most 29 managed servers')
+    h=a.host or ''; need(d['MODE']!='multi' or h,'--host is required in multi mode')
+    if d['MODE']=='single': need(not h,'--host is only for multi mode')
+    else: host(h,'--host')
+    s={'MS_NAME':name,'MS_HOST':h,'MS_PORT':str(port(a.port,'--port')),'MS_ADMIN_PORT':str(port(a.admin_port,'--admin-port')),'NM_PORT':str(port(a.nm_port,'--nm-port')),'MS_MEM_ARGS':a.mem_args,'MS_MEM_LIMIT':a.mem_limit}
+    valid_mem(a.mem_args,a.mem_limit,name); validate_ports(d,{**servers,name:s})
+    f=ROOT/'servers'/f'{name}.env'; need(not f.exists(),'Server config exists')
+    with f.open('x') as out: out.write(''.join(f'{k}={v}\n' for k,v in s.items()))
+    print(f'Created servers/{name}.env. Use start {name}; local-ca identities are generated on demand.')
+
+def template_copy(d,operation,path):
+    _,gid=image_user(d); ensure_export(gid); target=ROOT/'export'/'managed-domain.jar'; p=Path(path).expanduser().resolve()
+    if operation=='export-template':
+        need(template_exists(),'No template to export'); need(not p.exists(),'Output already exists')
+        # Preserve owner-only permissions; template contains domain encryption material.
+        with p.open('xb') as out:
+            cmd=['cat',str(target)] if os.geteuid()==0 else ['podman','unshare','cat',str(target)]
+            r=subprocess.run(cmd,stdout=out); need(r.returncode==0,'Template export failed')
+        p.chmod(0o600)
+    else:
+        need(p.is_file() and p.stat().st_size>0,'Missing template input'); need(not target.exists(),'Existing domain template will not be overwritten')
+        need(not (p.stat().st_mode & 0o077),'Template input must be owner-only (chmod 600)')
+        shutil.copyfile(p,target); mapped_chown(target,0,gid); target.chmod(0o640)
+    print('Template copied securely; transfer only through a trusted encrypted channel.')
+
+def parser():
+    p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='cmd',required=True)
+    sub.add_parser('validate',help='Offline validation of names, ports and memory')
+    s=sub.add_parser('init'); s.add_argument('--managed-only',action='store_true')
+    s=sub.add_parser('add-server'); s.add_argument('name'); s.add_argument('--port',required=True); s.add_argument('--admin-port',required=True); s.add_argument('--nm-port',required=True); s.add_argument('--host'); s.add_argument('--mem-args',default='-Xms1g -Xmx2g'); s.add_argument('--mem-limit',default='2560m')
+    s=sub.add_parser('start'); s.add_argument('name'); s.add_argument('--recreate',action='store_true')
+    s=sub.add_parser('start-all'); s.add_argument('--recreate',action='store_true')
+    for c in ('stop','logs','render'):
+        s=sub.add_parser(c); s.add_argument('name')
+    sub.add_parser('status')
+    s=sub.add_parser('remove-server',help='Deregister a stopped managed server; retain data'); s.add_argument('name'); s.add_argument('--confirm',action='store_true',required=True)
+    for c in ('export-template','import-template'):
+        s=sub.add_parser(c); s.add_argument('path')
+    return p
+
+def main():
+    a=parser().parse_args(); d=read_domain(); servers=read_servers(d)
+    if a.cmd=='validate':
+        print(f"Valid: {d['DOMAIN_NAME']} / {d['ADMIN_NAME']} / {d['MODE']} mode / {len(servers)} managed servers. All configured ports are unique.")
+        return
+    if a.cmd=='add-server': add(d,servers,a); return
+    if a.cmd=='render':
+        need(a.name=='admin' or a.name in servers,'Unknown server')
+        # Offline display deliberately omits runtime UID/GID guesses; no secrets in output.
+        project,c=identity(d,a.name,servers.get(a.name),0,0); c['WLS_UID']=c['WLS_GID']='DISCOVERED_FROM_ORACLE_IMAGE_AT_START'
+        print(json.dumps(c,indent=2)); return
+    check_platform()
+    if a.cmd=='init': init(d,servers,a.managed_only)
+    elif a.cmd=='start': start(d,servers,a.name,a.recreate)
+    elif a.cmd=='start-all':
+        need(d['MODE']=='single','In multi mode start each server on its designated host')
+        for n in ['admin']+list(servers): start(d,servers,n,a.recreate)
+    elif a.cmd=='status': run('podman','ps','-a','--filter',f'label=wls.domain={d["DOMAIN_NAME"]}')
+    elif a.cmd=='remove-server':
+        need(a.name in servers,'Unknown managed server')
+        admin=d['DOMAIN_NAME']+'-admin'; managed=d['DOMAIN_NAME']+'-'+slug(a.name)
+        need(is_running(admin),'Run remove-server on the Admin Server host')
+        need(not is_running(managed),'Stop the managed server container first (on its assigned host)')
+        run('podman','exec','--env',f'REMOVE_SERVER={a.name}',admin,'wlst.sh','-skipWLSModuleScanning','/opt/wls-platform/remove.py')
+        f=ROOT/'servers'/f'{a.name}.env'; archived=f.with_suffix('.env.disabled'); need(not archived.exists(),'Archived config already exists'); f.rename(archived)
+        print('Server deregistered. Container, volume, certificate and archived config retained; do not restart the retired container.')
+    elif a.cmd in ('stop','logs'):
+        need(a.name=='admin' or a.name in servers,'Unknown server')
+        project,_=identity(d,a.name,servers.get(a.name),0,0); need(exists_container(project),f'No container {project}')
+        if a.cmd=='stop': run('podman','stop','--time','120',project)
+        else: run('podman','logs','-f',project)
+    elif a.cmd in ('export-template','import-template'): template_copy(d,a.cmd,a.path)
+
+if __name__=='__main__':
+    try: main()
+    except (Failure,OSError,ValueError,KeyError) as e:
+        print(f'ERROR: {e}',file=sys.stderr); sys.exit(1)
+    except KeyboardInterrupt: sys.exit(130)

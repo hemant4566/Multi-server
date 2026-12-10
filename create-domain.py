@@ -1,0 +1,40 @@
+# Executed by Oracle WLST (Jython), not host Python.
+import os
+E = os.environ
+S = '/run/secrets/'
+def sec(name):
+    f = open(S + name)
+    try: return f.read().strip()
+    finally: f.close()
+cred = dict([line.strip().split('=',1) for line in sec('wls_admin').splitlines() if '=' in line])
+ks = sec('keystore_password')
+name = E['ADMIN_NAME']
+readTemplate('/u01/oracle/wlserver/common/templates/wls/wls.jar')
+setOption('DomainName', E['DOMAIN_NAME'])
+setOption('ServerStartMode', 'secure')
+cd('/Security/base_domain/User/weblogic')
+cmo.setName(cred['username']); cmo.setPassword(cred['password'])
+cd('/'); set('AdministrationPort', int(E['ADMIN_PORT'])); set('AdministrationPortEnabled', 'true')
+cd('/SecurityConfiguration/base_domain')
+set('NodeManagerUsername', cred['username']); set('NodeManagerPasswordEncrypted', cred['password'])
+cd('/'); create(E['CLUSTER_NAME'], 'Cluster')
+cd('/Clusters/' + E['CLUSTER_NAME']); set('ClusterMessagingMode', 'unicast')
+cd('/Servers/AdminServer')
+if name != 'AdminServer':
+    set('Name', name)
+    cd('/Servers/' + name)
+set('ListenAddress', E['ADMIN_HOST']); set('ListenPortEnabled', 'false')
+set('KeyStores', 'CustomIdentityAndCustomTrust')
+set('CustomIdentityKeyStoreFileName', S + 'identity.p12'); set('CustomIdentityKeyStoreType', 'PKCS12')
+set('CustomIdentityKeyStorePassPhraseEncrypted', ks)
+set('CustomTrustKeyStoreFileName', S + 'trust.p12'); set('CustomTrustKeyStoreType', 'PKCS12')
+set('CustomTrustKeyStorePassPhraseEncrypted', ks)
+create(name, 'SSL'); cd('SSL/' + name)
+set('Enabled', 'true'); set('ListenPort', int(E['ADMIN_SSL_PORT']))
+set('ServerPrivateKeyAlias', 'wls-identity'); set('ServerPrivateKeyPassPhraseEncrypted', ks)
+cd('/'); create('weblogic-remote-console', 'AppDeployment')
+cd('/AppDeployments/weblogic-remote-console')
+set('SourcePath', '/u01/oracle/wlserver/server/lib/wls-remote-console.war'); set('StagingMode', 'nostage')
+assign('AppDeployment', 'weblogic-remote-console', 'Target', name)
+writeDomain('/u01/oracle/user_projects/domains/' + E['DOMAIN_NAME']); closeTemplate()
+print('Secured domain created'); exit()
