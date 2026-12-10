@@ -1,0 +1,352 @@
+# Oracle Linux / Podman Compose. Do not disable SELinux.
+services:
+  init:
+    image: ${WLS_IMAGE}
+    profiles: [setup]
+    user: '0'
+    network_mode: none
+    restart: 'no'
+    stdin_open: true
+    security_opt:
+    - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    entrypoint: [/bin/bash, -ec]
+    volumes:
+    - admin-data:/init/admin
+    - ms1-data:/init/ms1
+    - ms2-data:/init/ms2
+    - export:/init/export
+    - credentials:/init/credentials
+    tmpfs:
+    - /run/import:rw,nosuid,nodev,noexec,mode=0700
+    command:
+    - |
+      umask 077
+      tar -xf - -C /run/import -- identity.jks trust.jks wls_admin keystore_password app_env
+      for f in identity.jks trust.jks wls_admin keystore_password app_env; do
+        test -f /run/import/$$f && test ! -L /run/import/$$f || exit 1
+      done
+      for f in identity.jks trust.jks wls_admin keystore_password; do
+        test -s /run/import/$$f || { echo "Missing or empty $$f"; exit 1; }
+      done
+      group=$$(id -gn oracle)
+      for d in admin ms1 ms2 export credentials; do
+        chown oracle:$$group /init/$$d
+        chmod 700 /init/$$d
+      done
+      for f in identity.jks trust.jks wls_admin keystore_password app_env; do
+        install -o oracle -g "$$group" -m 600 /run/import/$$f /init/credentials/$$f
+      done
+      echo 'Persistent volumes and JKS credentials initialized.'
+  admin:
+    image: ${WLS_IMAGE}
+    restart: unless-stopped
+    user: oracle
+    cap_drop: &id001
+    - ALL
+    security_opt: &id002
+    - no-new-privileges:true
+    stop_grace_period: 120s
+    entrypoint: &id003
+    - /bin/bash
+    - -c
+    command: &id004
+    - |
+      #!/bin/bash
+      set -euo pipefail
+      umask 077
+      SECRETS=/run/secrets
+      PLATFORM=/opt/wls-platform
+      D=/u01/oracle/user_projects/domains/$${DOMAIN_NAME}
+      export D
+      load_app_env() {
+        local line key value
+        while IFS= read -r line || [[ -n "$$line" ]]; do
+          line=$${line%$$'\r'}
+          [[ -z "$$line" || "$$line" == \#* ]] && continue
+          [[ "$$line" == *=* ]] || { echo 'Invalid app.env entry'; return 1; }
+          key=$${line%%=*}; value=$${line#*=}
+          [[ "$$key" =~ ^APP_[A-Za-z0-9_]+$$ ]] || { echo 'app.env permits APP_ variables only'; return 1; }
+          export "$$key=$$value"
+        done < "$$SECRETS/app_env"
+      }
+      prepare_boot() {
+        load_app_env
+        keytool -list -rfc -keystore "$$SECRETS/trust.jks" -storetype JKS -storepass:file "$$SECRETS/keystore_password" | sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' > /run/wls/ca.pem
+        test -s /run/wls/ca.pem
+        install -m 600 "$$SECRETS/wls_admin" /run/wls/boot.properties
+        export JAVA_OPTIONS="$${JAVA_OPTIONS:-} -Dweblogic.system.BootIdentityFile=/run/wls/boot.properties"
+      }
+      prepare_curl() {
+        local u p
+        u=$$(sed -n 's/^username=//p' "$$SECRETS/wls_admin" | tr -d '\r')
+        p=$$(sed -n 's/^password=//p' "$$SECRETS/wls_admin" | tr -d '\r')
+        u=$${u//\\/\\\\}; u=$${u//\"/\\\"}
+        p=$${p//\\/\\\\}; p=$${p//\"/\\\"}
+        printf 'user = "%s:%s"\n' "$$u" "$$p" > /run/wls/curl.cfg
+        chmod 600 /run/wls/curl.cfg
+      }
+      https() { curl --silent --show-error --connect-timeout 5 --max-time 30 --cacert "/run/wls/ca.pem" "$$@"; }
+
+      if [[ "$$WLS_ROLE" == admin ]]; then
+          #!/bin/bash
+
+          prepare_boot
+          if [[ ! -f "$$D/config/config.xml" ]]; then
+            echo "Creating secured WebLogic domain $$DOMAIN_NAME"
+            wlst.sh "$$PLATFORM/configure-domain.py"
+            [[ -f "$$D/config/config.xml" ]] || { echo 'Domain creation failed'; exit 1; }
+          fi
+          if [[ ! -s /export/managed-domain.jar ]]; then
+            echo 'Packing encrypted managed-domain template'
+            tmpdir=$$(mktemp -d /export/.pack.XXXXXX)
+            trap 'rm -rf "$$tmpdir"' EXIT
+            /u01/oracle/oracle_common/common/bin/pack.sh -managed=true -domain="$$D" \
+              -template="$$tmpdir/managed-domain.jar" -template_name="$$DOMAIN_NAME managed" -log=STDOUT -log_priority=WARNING
+            chmod 640 "$$tmpdir/managed-domain.jar"
+            mv "$$tmpdir/managed-domain.jar" /export/managed-domain.jar
+            rmdir "$$tmpdir"; trap - EXIT
+          fi
+          exec "$$D/startWebLogic.sh"
+      else
+      #!/bin/bash
+
+      prepare_boot
+      prepare_curl
+      if [[ ! -f "$$D/bin/startManagedWebLogic.sh" ]]; then
+        for ((i=0;i<180;i++)); do [[ -s /export/managed-domain.jar ]] && break; sleep 5; done
+          [[ -s /export/managed-domain.jar ]] || { echo 'Missing managed-domain.jar'; exit 1; }
+        /u01/oracle/oracle_common/common/bin/unpack.sh -template=/export/managed-domain.jar -domain="$$D" -log=STDOUT -log_priority=WARNING
+        [[ -f "$$D/bin/startManagedWebLogic.sh" ]] || { echo 'Unpack failed'; exit 1; }
+      fi
+      A="https://$${ADMIN_HOST}:$${ADMIN_PORT}"
+      ready=0
+      for ((i=0;i<90;i++)); do
+        if https --fail -o /dev/null "$$A/weblogic/ready"; then ready=1; break; fi
+        echo "Waiting for verified TLS connection to $$A"; sleep 10
+      done
+      [[ "$$ready" == 1 ]] || { echo 'Admin readiness failed; check DNS, trust and firewall'; exit 1; }
+      c=$$(https -K /run/wls/curl.cfg -o /dev/null -w '%{http_code}' -H 'Accept: application/json' "$$A/management/weblogic/latest/domainConfig/servers/$$SERVER_NAME")
+      [[ "$$c" == 200 || "$$c" == 404 ]] || { echo "Admin registration check failed (HTTP $$c)"; exit 1; }
+      # The online WLST script is idempotent and also detects changed listen ports.
+      wlst.sh -skipWLSModuleScanning "$$PLATFORM/configure-domain.py"
+      NM=/run/wls/nm; mkdir -p "$$NM"
+      KS=$$(tr -d '\r\n' < "$$SECRETS/keystore_password")
+      printf '%s=%s\n' "$$DOMAIN_NAME" "$$D" > "$$NM/nodemanager.domains"
+      cat > "$$NM/nodemanager.properties" <<NMPROPS
+      ListenAddress=$$SERVER_HOST
+      ListenPort=$$NM_PORT
+      SecureListener=true
+      AuthenticationEnabled=true
+      NodeManagerHome=$$NM
+      DomainsFile=$$NM/nodemanager.domains
+      DomainsFileEnabled=true
+      LogFile=$$NM/nodemanager.log
+      LogToStderr=true
+      LogLevel=INFO
+      JavaHome=$$JAVA_HOME
+      CrashRecoveryEnabled=false
+      NativeVersionEnabled=true
+      QuitEnabled=false
+      StateCheckInterval=500
+      weblogic.StartScriptEnabled=true
+      weblogic.StartScriptName=startWebLogic.sh
+      weblogic.StopScriptEnabled=false
+      KeyStores=CustomIdentityAndCustomTrust
+      CustomIdentityKeyStoreFileName=$$SECRETS/identity.jks
+      CustomIdentityKeyStoreType=JKS
+      CustomIdentityKeyStorePassPhrase=$$KS
+      CustomIdentityAlias=$$KEY_ALIAS
+      CustomIdentityPrivateKeyPassPhrase=$$KS
+      CustomTrustKeyStoreFileName=$$SECRETS/trust.jks
+      CustomTrustKeyStoreType=JKS
+      CustomTrustKeyStorePassPhrase=$$KS
+      NMPROPS
+      unset KS
+      chmod 600 "$$NM/nodemanager.properties" "$$NM/nodemanager.domains"
+      L="$$D/servers/$$SERVER_NAME/logs"; mkdir -p "$$L"; touch "$$L/$$SERVER_NAME.out"
+      tail -n0 -F "$$L/$$SERVER_NAME.out" 2>/dev/null & TAILPID=$$!
+      export NODEMGR_HOME="$$NM"
+      JAVA_OPTIONS="$$JAVA_OPTIONS -Dweblogic.RootDirectory=$$D" /u01/oracle/wlserver/server/bin/startNodeManager.sh & NMPID=$$!
+      request_start() {
+        local i c
+        for ((i=0;i<90;i++)); do
+          kill -0 "$$NMPID" 2>/dev/null || return 1
+          if (exec 3<>/dev/tcp/"$$SERVER_HOST"/"$$NM_PORT") 2>/dev/null; then break; fi
+          sleep 2
+        done
+        for ((i=0;i<30;i++)); do
+          c=$$(https -K /run/wls/curl.cfg -X POST -H 'X-Requested-By: podman' -H 'Content-Type: application/json' \
+            -H 'Accept: application/json' -d '{}' -o /dev/null -w '%{http_code}' \
+            "$$A/management/weblogic/latest/domainRuntime/serverLifeCycleRuntimes/$$SERVER_NAME/start") || c=000
+          echo "Start request for $$SERVER_NAME: HTTP $$c"
+          [[ "$$c" == 200 || "$$c" == 202 ]] && return 0
+          if https --fail -o /dev/null "https://$$SERVER_HOST:$$MS_ADMIN_PORT/weblogic/ready"; then return 0; fi
+          sleep 10
+        done
+        echo 'Node Manager start request failed'; return 1
+      }
+      (request_start || kill -TERM "$$NMPID" 2>/dev/null || true) & REQPID=$$!
+      wls_pids() {
+        local p
+        for p in /proc/[0-9]*; do
+          [[ "$$(readlink "$$p/exe" 2>/dev/null || true)" == "$$JAVA_HOME/bin/java" ]] || continue
+          if tr '\0' ' ' < "$$p/cmdline" 2>/dev/null | grep -q ' weblogic.Server'; then echo "$${p#/proc/}"; fi
+        done
+        return 0
+      }
+      on_stop() {
+        trap - TERM INT
+        kill "$$REQPID" 2>/dev/null || true
+        local pids i; pids=$$(wls_pids)
+        if [[ -n "$$pids" ]]; then
+          # shellcheck disable=SC2086
+          kill -TERM $$pids 2>/dev/null || true
+          for ((i=0;i<90;i++)); do [[ -z "$$(wls_pids)" ]] && break; sleep 1; done
+        fi
+        kill -TERM "$$NMPID" "$$TAILPID" 2>/dev/null || true
+        wait "$$NMPID" 2>/dev/null || true
+        exit 0
+      }
+      trap on_stop TERM INT
+      set +e; wait "$$NMPID"; rc=$$?; kill "$$TAILPID" "$$REQPID" 2>/dev/null; exit "$$rc"
+
+      fi
+    tmpfs: &id005
+    - /run/wls:rw,nosuid,nodev,noexec,mode=1777
+    healthcheck: &id006
+      test:
+      - CMD-SHELL
+      - curl --fail --silent --show-error --connect-timeout 3 --max-time 8 --cacert /run/wls/ca.pem "https://$${SERVER_HOST}:$${HEALTH_PORT}/weblogic/ready"
+        -o /dev/null
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+    container_name: ${ADMIN_HOST}
+    hostname: ${ADMIN_HOST}
+    environment:
+      DOMAIN_NAME: ${DOMAIN_NAME}
+      CLUSTER_NAME: ${CLUSTER_NAME}
+      ADMIN_NAME: ${ADMIN_NAME}
+      ADMIN_HOST: ${ADMIN_HOST}
+      ADMIN_PORT: ${ADMIN_PORT}
+      ADMIN_SSL_PORT: ${ADMIN_SSL_PORT}
+      KEY_ALIAS: ${KEY_ALIAS}
+      DERBY_FLAG: 'false'
+      WLS_ROLE: admin
+      SERVER_NAME: ${ADMIN_NAME}
+      SERVER_HOST: ${ADMIN_HOST}
+      HEALTH_PORT: ${ADMIN_PORT}
+      USER_MEM_ARGS: ${ADMIN_MEM_ARGS}
+    mem_limit: ${ADMIN_MEM_LIMIT}
+    volumes:
+    - admin-data:/u01/oracle/user_projects
+    - credentials:/run/secrets:ro
+    - export:/export
+    - ./configure-domain.py:/opt/wls-platform/configure-domain.py:ro,z
+    networks:
+      domain-net:
+        aliases:
+        - ${ADMIN_HOST}
+    ports:
+    - ${BIND_IP}:${ADMIN_PORT}:${ADMIN_PORT}
+    - ${BIND_IP}:${ADMIN_SSL_PORT}:${ADMIN_SSL_PORT}
+  ms1:
+    image: ${WLS_IMAGE}
+    restart: unless-stopped
+    user: oracle
+    cap_drop: *id001
+    security_opt: *id002
+    stop_grace_period: 120s
+    entrypoint: *id003
+    command: *id004
+    tmpfs: *id005
+    healthcheck: *id006
+    container_name: ${MS1_HOST}
+    hostname: ${MS1_HOST}
+    environment:
+      DOMAIN_NAME: ${DOMAIN_NAME}
+      CLUSTER_NAME: ${CLUSTER_NAME}
+      ADMIN_NAME: ${ADMIN_NAME}
+      ADMIN_HOST: ${ADMIN_HOST}
+      ADMIN_PORT: ${ADMIN_PORT}
+      ADMIN_SSL_PORT: ${ADMIN_SSL_PORT}
+      KEY_ALIAS: ${KEY_ALIAS}
+      DERBY_FLAG: 'false'
+      WLS_ROLE: ms
+      SERVER_NAME: ${MS1_NAME}
+      SERVER_HOST: ${MS1_HOST}
+      HEALTH_PORT: ${MS1_ADMIN_PORT}
+      USER_MEM_ARGS: ${MS1_MEM_ARGS}
+      MS_PORT: ${MS1_PORT}
+      MS_ADMIN_PORT: ${MS1_ADMIN_PORT}
+      NM_PORT: ${MS1_NM_PORT}
+    mem_limit: ${MS1_MEM_LIMIT}
+    volumes:
+    - ms1-data:/u01/oracle/user_projects
+    - credentials:/run/secrets:ro
+    - export:/export:ro
+    - ./configure-domain.py:/opt/wls-platform/configure-domain.py:ro,z
+    networks:
+      domain-net:
+        aliases:
+        - ${MS1_HOST}
+    ports:
+    - ${BIND_IP}:${MS1_PORT}:${MS1_PORT}
+  ms2:
+    image: ${WLS_IMAGE}
+    restart: unless-stopped
+    user: oracle
+    cap_drop: *id001
+    security_opt: *id002
+    stop_grace_period: 120s
+    entrypoint: *id003
+    command: *id004
+    tmpfs: *id005
+    healthcheck: *id006
+    container_name: ${MS2_HOST}
+    hostname: ${MS2_HOST}
+    environment:
+      DOMAIN_NAME: ${DOMAIN_NAME}
+      CLUSTER_NAME: ${CLUSTER_NAME}
+      ADMIN_NAME: ${ADMIN_NAME}
+      ADMIN_HOST: ${ADMIN_HOST}
+      ADMIN_PORT: ${ADMIN_PORT}
+      ADMIN_SSL_PORT: ${ADMIN_SSL_PORT}
+      KEY_ALIAS: ${KEY_ALIAS}
+      DERBY_FLAG: 'false'
+      WLS_ROLE: ms
+      SERVER_NAME: ${MS2_NAME}
+      SERVER_HOST: ${MS2_HOST}
+      HEALTH_PORT: ${MS2_ADMIN_PORT}
+      USER_MEM_ARGS: ${MS2_MEM_ARGS}
+      MS_PORT: ${MS2_PORT}
+      MS_ADMIN_PORT: ${MS2_ADMIN_PORT}
+      NM_PORT: ${MS2_NM_PORT}
+    mem_limit: ${MS2_MEM_LIMIT}
+    volumes:
+    - ms2-data:/u01/oracle/user_projects
+    - credentials:/run/secrets:ro
+    - export:/export:ro
+    - ./configure-domain.py:/opt/wls-platform/configure-domain.py:ro,z
+    networks:
+      domain-net:
+        aliases:
+        - ${MS2_HOST}
+    ports:
+    - ${BIND_IP}:${MS2_PORT}:${MS2_PORT}
+volumes:
+  admin-data:
+    name: ${DOMAIN_NAME}-admin-data
+  ms1-data:
+    name: ${DOMAIN_NAME}-ms1-data
+  ms2-data:
+    name: ${DOMAIN_NAME}-ms2-data
+  credentials:
+    name: ${DOMAIN_NAME}-credentials
+  export:
+    name: ${DOMAIN_NAME}-export
+networks:
+  domain-net: {}
