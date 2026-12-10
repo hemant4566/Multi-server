@@ -1,6 +1,6 @@
 # WebLogic 15.1.1 on Oracle Linux — Podman Compose
 
-Adapted from the WebLogic platform design in [hemant4566/Multi-server](https://github.com/hemant4566/Multi-server/tree/main/weblogic-platform). This is a separate implementation package, not a commit to that repository. It targets Oracle Linux with SELinux **Enforcing**, Podman and the standalone `podman-compose` provider. It preserves the original WLST domain creation, managed-domain pack/unpack, managed-server registration, Node Manager, TLS and per-server project architecture, while replacing automatic port slots with explicit ports.
+Adapted from the WebLogic platform design This is a separate implementation package, not a commit to that repository. It targets Oracle Linux with SELinux **Enforcing**, Podman and the standalone `podman-compose` provider. It preserves the original WLST domain creation, managed-domain pack/unpack, managed-server registration, Node Manager, TLS and per-server project architecture, while replacing automatic port slots with explicit ports.
 
 **Validation status:** static YAML, Python and shell checks and offline configuration tests are included. Oracle WebLogic, Podman, WLST and actual SELinux behavior have not been exercised on a live Oracle Linux host. Test on a non-production machine first. This is a new-domain deployment, not an in-place conversion of an existing Docker domain volume.
 
